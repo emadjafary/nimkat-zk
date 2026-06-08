@@ -1,13 +1,11 @@
 """
-sync_service.py — سرویس سینک خودکار با سرور وبسایت
+sync_service.py — سرویس اصلی (نسخه ۲)
 
-هر X دقیقه یکبار:
-1. داده‌های جدید را از دستگاه ZKTeco می‌گیرد
-2. اگر اینترنت وصل است → به سرور وبسایت ارسال می‌کند
-3. اگر آفلاین است → در SQLite محلی نگه می‌دارد
-4. به محض اتصال اینترنت، صف آفلاین را هم ارسال می‌کند
-
-اجرا: python sync_service.py
+قابلیت‌های جدید:
+- Auto-Discovery دستگاه در شبکه + Fallback به config.json
+- Polling دستورات کاربر از وب‌سایت (user_manager)
+- احراز هویت با Bearer Token
+- همه قابلیت‌های قبلی (sync، آفلاین صف، HMAC)
 """
 
 import sqlite3
@@ -17,11 +15,18 @@ import logging
 import socket
 import os
 import hashlib
+import threading
 from datetime import datetime, date
 from pathlib import Path
 
 import requests
-from zk_connector import ZKTecoConnector
+from dotenv import load_dotenv
+from zk import ZK
+
+from device_discovery import discover_device, manual_connect, load_config, save_config
+from user_manager import run_user_manager_loop
+
+load_dotenv()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -34,24 +39,26 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ──────────────────────────────────────────────
-# تنظیمات — اینجا را ویرایش کنید
+# تنظیمات
 # ──────────────────────────────────────────────
-ZK_IP          = os.getenv("ZK_IP", "192.168.1.201")
 ZK_PORT        = int(os.getenv("ZK_PORT", "4370"))
 ZK_PASSWORD    = int(os.getenv("ZK_PASSWORD", "0"))
+ZK_IP_MANUAL   = os.getenv("ZK_IP", "")           # اگر خالی باشد → Auto-Discovery
 
-REMOTE_URL     = os.getenv("REMOTE_URL", "https://yourwebsite.com/api/attendance/sync")
-API_SECRET     = os.getenv("API_SECRET", "your-secret-key-here")   # باید با سرور یکسان باشد
+REMOTE_URL     = os.getenv("REMOTE_URL", "https://yourwebsite.com")
+API_SECRET     = os.getenv("API_SECRET", "your-secret-key")
+API_TOKEN      = os.getenv("API_TOKEN", "")        # توکن احراز هویت وب‌سایت
 
-SYNC_INTERVAL  = int(os.getenv("SYNC_INTERVAL", "300"))   # هر چند ثانیه یکبار (300 = 5 دقیقه)
+SYNC_INTERVAL  = int(os.getenv("SYNC_INTERVAL", "300"))
 LOCAL_DB       = os.getenv("LOCAL_DB", "attendance_local.db")
 # ──────────────────────────────────────────────
 
 
-# ──────────────── دیتابیس محلی ────────────────
+# ──────────────────────────────────────────────
+# دیتابیس محلی (بدون تغییر از نسخه قبل)
+# ──────────────────────────────────────────────
 
 def init_db():
-    """ساخت جدول‌های SQLite محلی"""
     conn = sqlite3.connect(LOCAL_DB)
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS attendance_queue (
@@ -63,31 +70,26 @@ def init_db():
             synced      INTEGER DEFAULT 0,
             created_at  TEXT DEFAULT (datetime('now'))
         );
-
         CREATE TABLE IF NOT EXISTS users_cache (
             user_id     TEXT PRIMARY KEY,
             name        TEXT,
             updated_at  TEXT DEFAULT (datetime('now'))
         );
-
         CREATE TABLE IF NOT EXISTS sync_log (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            synced_at   TEXT,
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            synced_at    TEXT,
             records_sent INTEGER,
-            success     INTEGER,
-            message     TEXT
+            success      INTEGER,
+            message      TEXT
         );
-
         CREATE UNIQUE INDEX IF NOT EXISTS idx_att_unique
             ON attendance_queue(user_id, timestamp);
     """)
     conn.commit()
     conn.close()
-    logger.info("Local DB initialized")
 
 
-def save_records_locally(records: list[dict], users: list[dict]):
-    """ذخیره رکوردها و کاربران در SQLite"""
+def save_records_locally(records: list, users: list) -> int:
     conn = sqlite3.connect(LOCAL_DB)
     saved = 0
     for r in records:
@@ -97,23 +99,19 @@ def save_records_locally(records: list[dict], users: list[dict]):
                 (r["user_id"], r["timestamp"], r.get("punch", 0), r.get("status", 0))
             )
             saved += conn.execute("SELECT changes()").fetchone()[0]
-        except Exception as e:
-            logger.warning(f"Insert error: {e}")
-
+        except Exception:
+            pass
     for u in users:
         conn.execute(
             "INSERT OR REPLACE INTO users_cache (user_id, name) VALUES (?,?)",
             (u["user_id"], u.get("name", ""))
         )
-
     conn.commit()
     conn.close()
-    logger.info(f"Saved {saved} new records to local DB")
     return saved
 
 
-def get_unsynced_records() -> list[dict]:
-    """دریافت رکوردهایی که هنوز به سرور ارسال نشده‌اند"""
+def get_unsynced_records() -> list:
     conn = sqlite3.connect(LOCAL_DB)
     rows = conn.execute(
         "SELECT id, user_id, timestamp, punch, status FROM attendance_queue WHERE synced=0 ORDER BY timestamp LIMIT 500"
@@ -122,15 +120,14 @@ def get_unsynced_records() -> list[dict]:
     return [{"_id": r[0], "user_id": r[1], "timestamp": r[2], "punch": r[3], "status": r[4]} for r in rows]
 
 
-def get_all_users() -> list[dict]:
+def get_all_users() -> list:
     conn = sqlite3.connect(LOCAL_DB)
     rows = conn.execute("SELECT user_id, name FROM users_cache").fetchall()
     conn.close()
     return [{"user_id": r[0], "name": r[1]} for r in rows]
 
 
-def mark_synced(ids: list[int]):
-    """علامت‌گذاری رکوردهای ارسال‌شده"""
+def mark_synced(ids: list):
     if not ids:
         return
     conn = sqlite3.connect(LOCAL_DB)
@@ -149,27 +146,28 @@ def log_sync(count: int, success: bool, message: str):
     conn.close()
 
 
-# ──────────────── بررسی اینترنت ────────────────
+# ──────────────────────────────────────────────
+# بررسی اینترنت
+# ──────────────────────────────────────────────
 
-def is_internet_available(host="8.8.8.8", port=53, timeout=3) -> bool:
-    """بررسی ساده اتصال اینترنت"""
+def is_internet_available() -> bool:
     try:
-        socket.setdefaulttimeout(timeout)
-        socket.socket(socket.AF_INET, socket.SOCK_STREAM).connect((host, port))
+        socket.setdefaulttimeout(3)
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM).connect(("8.8.8.8", 53))
         return True
     except Exception:
         return False
 
 
-# ──────────────── ارسال به سرور ────────────────
+# ──────────────────────────────────────────────
+# ارسال به سرور (با HMAC امضا)
+# ──────────────────────────────────────────────
 
 def make_signature(payload: str) -> str:
-    """امضای HMAC برای احراز هویت"""
     return hashlib.sha256(f"{API_SECRET}{payload}".encode()).hexdigest()
 
 
-def push_to_remote(records: list[dict], users: list[dict]) -> tuple[bool, str]:
-    """ارسال داده‌ها به سرور وبسایت"""
+def push_to_remote(records: list, users: list) -> tuple[bool, str]:
     if not records:
         return True, "nothing to send"
 
@@ -177,20 +175,23 @@ def push_to_remote(records: list[dict], users: list[dict]) -> tuple[bool, str]:
         "records": records,
         "users": users,
         "sent_at": datetime.now().isoformat(),
-        "device_ip": ZK_IP,
     }
     body = json.dumps(payload, ensure_ascii=False)
     signature = make_signature(body)
 
+    headers = {
+        "Content-Type": "application/json",
+        "X-Signature": signature,
+    }
+    # اگر Token تنظیم شده، آن را هم اضافه کن
+    if API_TOKEN:
+        headers["Authorization"] = f"Bearer {API_TOKEN}"
+
     try:
         resp = requests.post(
-            REMOTE_URL,
+            f"{REMOTE_URL.rstrip('/')}/attendance/api/sync.php",
             data=body,
-            headers={
-                "Content-Type": "application/json",
-                "X-Signature": signature,
-                "X-Device": ZK_IP,
-            },
+            headers=headers,
             timeout=15,
         )
         if resp.status_code == 200:
@@ -199,24 +200,53 @@ def push_to_remote(records: list[dict], users: list[dict]) -> tuple[bool, str]:
             return False, f"HTTP {resp.status_code}: {resp.text[:200]}"
     except requests.exceptions.ConnectionError:
         return False, "connection error"
-    except requests.exceptions.Timeout:
-        return False, "request timed out"
     except Exception as e:
         return False, str(e)
 
 
-# ──────────────── چرخه اصلی ────────────────
+# ──────────────────────────────────────────────
+# کشف / اتصال دستگاه
+# ──────────────────────────────────────────────
 
-def fetch_from_device() -> tuple[list, list]:
-    """دریافت داده از دستگاه ZKTeco"""
+def get_device_ip() -> str | None:
+    """
+    تعیین IP دستگاه:
+    1. اگر ZK_IP_MANUAL تنظیم شده → حالت دستی
+    2. در غیر این صورت → Auto-Discovery
+    """
+    if ZK_IP_MANUAL:
+        logger.info(f"Manual mode: using IP {ZK_IP_MANUAL}")
+        result = manual_connect(ZK_IP_MANUAL, ZK_PORT, ZK_PASSWORD)
+        if result:
+            return ZK_IP_MANUAL
+        logger.error(f"Cannot connect to manual IP: {ZK_IP_MANUAL}")
+        return None
+
+    logger.info("Auto-Discovery mode: scanning network...")
+    result = discover_device(ZK_PORT, ZK_PASSWORD)
+    if result:
+        return result["ip"]
+    return None
+
+
+# ──────────────────────────────────────────────
+# چرخه اصلی Sync
+# ──────────────────────────────────────────────
+
+def fetch_from_device(ip: str) -> tuple[list, list]:
     try:
-        connector = ZKTecoConnector(ZK_IP, ZK_PORT, password=ZK_PASSWORD)
-        if not connector.connect():
-            logger.warning("Cannot connect to ZKTeco device")
-            return [], []
-        with connector:
-            users = connector.get_users()
-            records = connector.get_attendance()
+        zk = ZK(ip, port=ZK_PORT, timeout=10, password=ZK_PASSWORD)
+        conn = zk.connect()
+        users   = [{"user_id": u.user_id, "name": u.name} for u in conn.get_users()]
+        records = []
+        for att in conn.get_attendance():
+            records.append({
+                "user_id": att.user_id,
+                "timestamp": att.timestamp.isoformat() if hasattr(att.timestamp, "isoformat") else str(att.timestamp),
+                "punch": att.punch,
+                "status": att.status,
+            })
+        conn.disconnect()
         logger.info(f"Fetched {len(records)} records, {len(users)} users from device")
         return records, users
     except Exception as e:
@@ -224,23 +254,20 @@ def fetch_from_device() -> tuple[list, list]:
         return [], []
 
 
-def sync_cycle():
-    """یک چرخه کامل سینک"""
+def sync_cycle(device_ip: str):
     logger.info("── Sync cycle started ──")
 
-    # ۱. دریافت از دستگاه
-    records, users = fetch_from_device()
+    records, users = fetch_from_device(device_ip)
     if records:
-        save_records_locally(records, users)
+        saved = save_records_locally(records, users)
+        logger.info(f"Saved {saved} new records to local DB")
 
-    # ۲. بررسی اینترنت
     if not is_internet_available():
-        logger.info("Offline — data saved locally, will sync later")
+        logger.info("Offline — data queued locally")
         return
 
-    # ۳. ارسال رکوردهای صف
-    unsynced = get_unsynced_records()
-    all_users = get_all_users()
+    unsynced   = get_unsynced_records()
+    all_users  = get_all_users()
 
     if not unsynced:
         logger.info("Nothing to sync")
@@ -259,17 +286,42 @@ def sync_cycle():
         log_sync(len(unsynced), False, message)
 
 
+# ──────────────────────────────────────────────
+# نقطه شروع
+# ──────────────────────────────────────────────
+
 def run():
-    """حلقه اصلی سرویس"""
-    logger.info(f"Sync service started | Device: {ZK_IP} | Remote: {REMOTE_URL} | Interval: {SYNC_INTERVAL}s")
+    logger.info("ZKTeco Sync Service v2 starting...")
     init_db()
 
+    # کشف دستگاه
+    device_ip = get_device_ip()
+    if not device_ip:
+        logger.error("No device found. Set ZK_IP manually or check network.")
+        return
+
+    logger.info(f"Device IP: {device_ip}")
+
+    # راه‌اندازی User Manager در thread جداگانه
+    if API_TOKEN:
+        stop_event = threading.Event()
+        um_thread = threading.Thread(
+            target=run_user_manager_loop,
+            args=(REMOTE_URL, API_TOKEN, stop_event),
+            daemon=True,
+            name="UserManager"
+        )
+        um_thread.start()
+        logger.info("User manager polling thread started")
+    else:
+        logger.warning("API_TOKEN not set — user management disabled")
+
+    # حلقه اصلی Sync
     while True:
         try:
-            sync_cycle()
+            sync_cycle(device_ip)
         except Exception as e:
-            logger.error(f"Unexpected error in sync cycle: {e}")
-
+            logger.error(f"Sync cycle error: {e}")
         logger.info(f"Next sync in {SYNC_INTERVAL} seconds...")
         time.sleep(SYNC_INTERVAL)
 
